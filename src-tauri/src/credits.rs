@@ -366,10 +366,11 @@ pub fn earned_gap(recorded: f64, observed: f64) -> f64 {
     round2((observed - recorded).max(0.0))
 }
 
-/// 是否保留本地旧值:接口返回 0 而本地已有正值 → 视为疑似取数失败。
-/// 真实下降(new > 0 且小于 old)与真实清零(old == 0)都不受影响。
-pub fn should_keep_old_value(old: f64, new: f64) -> bool {
-    new == 0.0 && old > 0.0
+/// 是否保留本地旧值:按凭证状态区分。
+/// 凭证有效时,接口返回 0 视为真实清零;凭证失效(非 valid)时才可能是取数失败。
+/// 真实下降(new > 0 且小于 old)与 old == 0 都不受影响。
+pub fn should_keep_old_value(old: f64, new: f64, credential_status: &str) -> bool {
+    new == 0.0 && old > 0.0 && credential_status != "valid"
 }
 
 /// 当日 per_account:剔除停用账号的 uid(rc.credits 原样保留,不删不改)。
@@ -534,13 +535,22 @@ pub async fn refresh_remaining_credits(
         match calc_remaining_credits(&jwt, client).await {
             Ok((credits, expire_at, non_checkin_earned, expired_remaining)) => {
                 let old = rc.credits.get(uid).copied().unwrap_or(0.0);
-                if should_keep_old_value(old, credits) {
-                    // 疑似取数失败(会话失效会把余额写成 0):保留旧值,不计成功
+                let cred_status = a.credential_status.as_deref().unwrap_or("");
+                if should_keep_old_value(old, credits, cred_status) {
+                    // 凭证失效时接口可能把余额写成 0:保留旧值,不计成功
                     fs_utils::app_log(
                         &state.data_dir,
-                        &format!("疑似取数失败,保留旧值 uid={uid} 旧={old:.2} 新=0"),
+                        &format!(
+                            "疑似取数失败(凭证非 valid),保留旧值 uid={uid} 旧={old:.2} 新=0"
+                        ),
                     );
                     continue;
+                }
+                if credits == 0.0 && old > 0.0 {
+                    fs_utils::app_log(
+                        &state.data_dir,
+                        &format!("余额归零(凭证 valid),接受接口值 uid={uid} 旧={old:.2} "),
+                    );
                 }
                 rc.credits.insert(uid.to_string(), credits);
                 if let Some(exp) = expire_at {
@@ -728,19 +738,43 @@ mod tests {
         assert!(earned_gap(0.0, observed) <= observed, "缺口不得超过观测入账");
     }
 
-    /// 可疑 0:本地有正值、接口回 0 才保留;真实下降与真实清零均照常处理
+    /// 可疑 0:仅凭证非 valid 时保留旧值;凭证 valid 的真实清零、真实下降均照常处理
     #[test]
     fn keep_old_value_only_for_suspicious_zero() {
         assert!(
-            should_keep_old_value(449.18, 0.0),
-            "旧值 > 0 且新值 = 0 必须保留旧值"
+            should_keep_old_value(449.18, 0.0, "expired"),
+            "凭证失效且旧值 > 0、新值 = 0 必须保留旧值"
         );
-        assert!(!should_keep_old_value(0.0, 0.0), "真实清零照常写入");
         assert!(
-            !should_keep_old_value(449.18, 21.0),
+            !should_keep_old_value(0.0, 0.0, "expired"),
+            "真实清零照常写入"
+        );
+        assert!(
+            !should_keep_old_value(449.18, 21.0, "expired"),
             "真实下降(new>0)不得被吞掉"
         );
-        assert!(!should_keep_old_value(0.0, 100.0), "正常新增不得被拦");
+        assert!(
+            !should_keep_old_value(0.0, 100.0, "expired"),
+            "正常新增不得被拦"
+        );
+    }
+
+    /// A64:凭证失效时接口回 0 → 保留旧值
+    #[test]
+    fn should_keep_old_value_keeps_when_cred_invalid() {
+        assert!(
+            should_keep_old_value(207.96, 0.0, "expired"),
+            "凭证 expired 时 0 视为取数失败,必须保留 207.96"
+        );
+    }
+
+    /// A64:凭证有效时接口回 0 → 接受为真实清零
+    #[test]
+    fn should_keep_old_value_accepts_zero_when_cred_valid() {
+        assert!(
+            !should_keep_old_value(207.96, 0.0, "valid"),
+            "凭证 valid 时 0 是真实清零,必须接受"
+        );
     }
 
     /// 停用号不再刷新 → 今日 per_account 缺该 uid → compute_consumed 必须跳过

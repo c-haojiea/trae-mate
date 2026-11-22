@@ -487,13 +487,20 @@ pub async fn fetch_remaining_credits(
     let mut rc: crate::models::RemainingCreditsFile =
         crate::fs_utils::read_json(&state.data_path("remaining_credits.json"));
     let old = rc.credits.get(&user_id).copied().unwrap_or(0.0);
-    if crate::credits::should_keep_old_value(old, credits) {
-        // 疑似取数失败(会话失效会把余额写成 0):保留旧值,不回写缓存
+    let cred_status = account.credential_status.as_deref().unwrap_or("");
+    if crate::credits::should_keep_old_value(old, credits, cred_status) {
+        // 凭证失效时接口可能把余额写成 0:保留旧值,不回写缓存
         crate::fs_utils::app_log(
             &state.data_dir,
-            &format!("疑似取数失败,保留旧值 uid={user_id} 旧={old:.2} 新=0"),
+            &format!("疑似取数失败(凭证非 valid),保留旧值 uid={user_id} 旧={old:.2} 新=0"),
         );
         return Ok(old);
+    }
+    if credits == 0.0 && old > 0.0 {
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!("余额归零(凭证 valid),接受接口值 uid={user_id} 旧={old:.2} "),
+        );
     }
     rc.credits.insert(user_id.clone(), credits);
     if let Some(exp) = expire_at {
