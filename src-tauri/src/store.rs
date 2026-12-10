@@ -27,8 +27,9 @@ pub struct AppState {
     pub jwt_refresh_lock: tokio::sync::Mutex<()>,
     /// 账号活动文件读写锁:避免并发 append 互相覆盖丢事件
     pub activity_lock: Mutex<()>,
-    /// 上一轮实例运行状态(accountId → running),用于检测 running true→false 补 closedAt
-    pub last_instance_running: Mutex<std::collections::HashMap<String, bool>>,
+    /// 上一轮实例运行状态(accountId → 最近一次观测到 running=true 的毫秒时刻),
+    /// 用于检测 running true→false 时以「最后看到运行」为关闭时刻补 closedAt
+    pub last_instance_running: Mutex<std::collections::HashMap<String, i64>>,
 }
 
 impl AppState {

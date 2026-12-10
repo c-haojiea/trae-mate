@@ -1022,8 +1022,7 @@ pub async fn get_all_instance_states(
     };
     let main = trae_machine::probe_main_instance();
     let mut map = serde_json::Map::new();
-    let mut new_running: std::collections::HashMap<String, bool> =
-        std::collections::HashMap::new();
+    let mut states: Vec<(String, bool)> = Vec::with_capacity(accounts.len());
     for account in &accounts {
         let source = trae_machine::account_state(account, &main);
         let is_main_account = main.1.as_deref()
@@ -1040,23 +1039,26 @@ pub async fn get_all_instance_states(
         if let Ok(v) = serde_json::to_value(st) {
             map.insert(account.id.clone(), v);
         }
-        new_running.insert(account.id.clone(), running);
+        states.push((account.id.clone(), running));
     }
 
-    // 状态迁移检测:旧=true 且 新=false → 实例已被用户关闭,给最近事件补 closedAt
+    // 状态迁移检测:running=true 记录「最后看到运行」的时刻;
+    // running=false 且上一轮有记录 → 实例已关闭,用 last_seen 决定 closedAt
     // 注:不持有 data 锁;返回的 map 已构建完成
-    let (now, closed_ids) = {
+    let now = now_ms();
+    let closed: Vec<(String, i64)> = {
         let mut last = state.last_instance_running.lock().unwrap();
-        let now = now_ms();
-        let closed_ids: Vec<String> = new_running
-            .iter()
-            .filter(|(id, running)| !**running && last.get(*id).copied().unwrap_or(false))
-            .map(|(id, _)| id.clone())
-            .collect();
-        *last = new_running;
-        (now, closed_ids)
+        let mut closed: Vec<(String, i64)> = Vec::new();
+        for (id, running) in &states {
+            if *running {
+                last.insert(id.clone(), now);
+            } else if let Some(last_seen) = last.remove(id) {
+                closed.push((id.clone(), last_seen));
+            }
+        }
+        closed
     };
-    for id in closed_ids {
+    for (id, last_seen) in closed {
         // data_dir 从已释放锁的 accounts 快照里取;目录遍历不持有 data 锁
         let data_dir = accounts
             .iter()
@@ -1064,12 +1066,19 @@ pub async fn get_all_instance_states(
             .and_then(|a| a.data_dir.as_deref())
             .filter(|d| !d.is_empty())
             .map(|d| latest_workspace_path(d));
-        close_latest_activity(
-            state.inner(),
-            &id,
-            now,
-            data_dir.flatten(),
-        );
+        let open_at = latest_unclosed_at(state.inner(), &id);
+        let closed_at = open_at.and_then(|at| decide_closed_at(at, last_seen));
+        if closed_at.is_none() {
+            if let Some(at) = open_at {
+                crate::fs_utils::app_log(
+                    &state.data_dir,
+                    &format!(
+                        "活动记录跨度超 24h(应用未运行期间关闭),不补关闭时间 uid={id} at={at}"
+                    ),
+                );
+            }
+        }
+        close_latest_activity(state.inner(), &id, closed_at, data_dir.flatten());
     }
 
     Ok(serde_json::Value::Object(map))
@@ -1163,12 +1172,12 @@ fn append_activity(
     }
 }
 
-/// 给该账号最近一条尚未关闭的事件补 closedAt,
+/// 给该账号最近一条尚未关闭的事件补 closedAt(或仅补 auto_project),
 /// 并写入关闭时最近活跃工作区路径(auto_project,无则保持 None)
 fn close_latest_activity(
     state: &AppState,
     account_id: &str,
-    at: i64,
+    closed_at: Option<i64>,
     auto_project: Option<String>,
 ) {
     let path = state.data_path("account_activity.json");
@@ -1182,7 +1191,7 @@ fn close_latest_activity(
             .max_by_key(|e| e.at);
         match target {
             Some(e) => {
-                e.closed_at = Some(at);
+                e.closed_at = closed_at;
                 e.auto_project = auto_project;
                 true
             }
@@ -1195,6 +1204,31 @@ fn close_latest_activity(
     if let Err(e) = crate::fs_utils::write_json(&path, &file) {
         crate::fs_utils::app_log(&state.data_dir, &format!("写入账号活动失败: {e}"));
     }
+}
+
+/// 轮询间隔:关闭时刻上界 = 最后看到运行 + 一个间隔
+const POLL_INTERVAL_MS: i64 = 15_000;
+
+/// 关闭时刻决策:以「最后一次看到运行」+ 轮询间隔为上界;
+/// 若该事件跨度超过 24h(应用未运行期间才关闭)则不补 closedAt
+fn decide_closed_at(at: i64, last_seen: i64) -> Option<i64> {
+    let candidate = last_seen.saturating_add(POLL_INTERVAL_MS);
+    if candidate - at > MAX_SESSION_MS {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+/// 该账号最近一条未关闭事件的 at(无则 None)
+fn latest_unclosed_at(state: &AppState, account_id: &str) -> Option<i64> {
+    let path = state.data_path("account_activity.json");
+    let file: crate::models::AccountActivityFile = crate::fs_utils::read_json(&path);
+    file.events
+        .iter()
+        .filter(|e| e.account_id == account_id && e.closed_at.is_none())
+        .map(|e| e.at)
+        .max()
 }
 
 /// 毫秒时间戳 → Asia/Shanghai 自然日
@@ -3267,7 +3301,7 @@ mod tests {
         )
         .unwrap();
 
-        close_latest_activity(&state, "a1", 999, None);
+        close_latest_activity(&state, "a1", Some(999), None);
 
         let got: crate::models::AccountActivityFile = crate::fs_utils::read_json(&path);
         assert_eq!(got.events.len(), 2);
@@ -3298,10 +3332,60 @@ mod tests {
         )
         .unwrap();
 
-        close_latest_activity(&state, "a1", 999, None);
+        close_latest_activity(&state, "a1", Some(999), None);
 
         let got: crate::models::AccountActivityFile = crate::fs_utils::read_json(&path);
         assert_eq!(got.events[0].closed_at, Some(150), "已关闭事件不被覆盖");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A66:关闭时刻取「最后看到运行」+ 15s,而不是检测到关闭的当前时刻
+    #[test]
+    fn close_time_uses_last_seen_not_now() {
+        let t = 1_800_000_000_000i64;
+        assert_eq!(
+            decide_closed_at(t - 600_000, t),
+            Some(t + 15_000),
+            "10 分钟前打开 → closedAt = last_seen + 轮询间隔"
+        );
+    }
+
+    /// A66:事件跨度超过 24h 不补 closedAt,仅写 auto_project(不写时长)
+    #[test]
+    fn close_time_skipped_when_over_24h() {
+        let t = 1_800_000_000_000i64;
+        let at = t - 48 * 3_600_000;
+        assert_eq!(decide_closed_at(at, t), None, "跨度 48h 不补关闭时间");
+
+        let (state, root) = activity_state("a66_skip_close");
+        let path = state.data_path("account_activity.json");
+        crate::fs_utils::write_json(
+            &path,
+            &crate::models::AccountActivityFile {
+                events: vec![crate::models::ActivityEvent {
+                    account_id: "a1".to_string(),
+                    desktop_user_id: None,
+                    at,
+                    entry: "card".to_string(),
+                    closed_at: None,
+                    tags_snapshot: Vec::new(),
+                    note: None,
+                    auto_project: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        close_latest_activity(
+            &state,
+            "a1",
+            decide_closed_at(at, t),
+            Some("d:/proj/skip".into()),
+        );
+
+        let got: crate::models::AccountActivityFile = crate::fs_utils::read_json(&path);
+        assert!(got.events[0].closed_at.is_none(), "超过 24h 不补 closedAt");
+        assert_eq!(got.events[0].auto_project.as_deref(), Some("d:/proj/skip"));
         let _ = fs::remove_dir_all(&root);
     }
 
