@@ -187,6 +187,9 @@ pub struct ActivityEvent {
     /// 该次打开的一句话记录(用户手写,最长 500 字)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// 关闭实例时自动记录的最近活跃工作区路径(用户未手写备注时的兜底线索)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_project: Option<String>,
 }
 
 /// 账号打开事件文件

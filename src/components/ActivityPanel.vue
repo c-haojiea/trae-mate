@@ -168,9 +168,9 @@
         </div>
       </div>
 
-      <!-- 每日活跃(最近 7 天) -->
+      <!-- 每日活跃(标题口径说明见 title:多号并发区间会重叠) -->
       <div class="stat-section">
-        <h4>每日活跃（最近 7 天）</h4>
+        <h4 title="多个账号同时运行时区间会重叠，合计值可能超过 24 小时">每日累计时长（各账号合计 · 最近 7 天）</h4>
         <div v-for="d in last7Days" :key="d.date" class="day-row">
           <span class="day-date">{{ d.date.slice(5) }}</span>
           <div class="day-bar-wrap">
@@ -270,6 +270,10 @@
           <!-- A63:该次打开的一句话记录 -->
           <div v-if="e.note" class="act-event-note" :title="e.note" @click="openEventNote(e)">
             {{ e.note }}
+          </div>
+          <!-- A65:关闭时自动记录的最近活跃工作区(手写备注优先在上,此条在下) -->
+          <div v-if="e.autoProject" class="act-event-project" :title="e.autoProject">
+            项目：{{ projectTail(e.autoProject) }}
           </div>
         </div>
       </template>
@@ -417,7 +421,11 @@ const filtered = computed(() => {
     return (
       a.name.toLowerCase().includes(kw) ||
       a.tags.some((t) => t.toLowerCase().includes(kw)) ||
-      (a.note || '').toLowerCase().includes(kw)
+      (a.note || '').toLowerCase().includes(kw) ||
+      a.projects.some((p) => p.path.toLowerCase().includes(kw)) ||
+      store.activityEvents.some(
+        (e) => e.accountId === a.id && (e.autoProject || '').toLowerCase().includes(kw)
+      )
     )
   })
   list = [...list]
@@ -495,6 +503,12 @@ function entryLabel(entry: string) {
 function baseName(p: string) {
   const parts = p.split(/[\\/]/).filter(Boolean)
   return parts.length ? parts[parts.length - 1] : p
+}
+
+// 项目路径最后两段(时间线小字展示;完整路径放 title)
+function projectTail(p: string) {
+  const parts = p.split(/[\\/]/).filter(Boolean)
+  return parts.slice(-2).join('/')
 }
 
 function projectTitle(a: ActivityAccount) {
@@ -1113,6 +1127,16 @@ async function saveEventNote() {
   font-style: italic;
   color: var(--text-secondary);
   cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A65:自动项目归属(关闭实例时记录) */
+.act-event-project {
+  padding: 0 0 6px 80px;
+  font-size: 11px;
+  color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

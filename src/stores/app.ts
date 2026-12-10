@@ -169,6 +169,8 @@ export interface ActivityTimelineEvent {
   entry: string
   /** 该次打开的一句话记录(无则 null) */
   note?: string | null
+  /** 关闭实例时自动记录的最近活跃工作区路径(无则 null) */
+  autoProject?: string | null
 }
 
 export interface ActivityPayload {

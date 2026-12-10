@@ -1057,7 +1057,19 @@ pub async fn get_all_instance_states(
         (now, closed_ids)
     };
     for id in closed_ids {
-        close_latest_activity(state.inner(), &id, now);
+        // data_dir 从已释放锁的 accounts 快照里取;目录遍历不持有 data 锁
+        let data_dir = accounts
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.data_dir.as_deref())
+            .filter(|d| !d.is_empty())
+            .map(|d| latest_workspace_path(d));
+        close_latest_activity(
+            state.inner(),
+            &id,
+            now,
+            data_dir.flatten(),
+        );
     }
 
     Ok(serde_json::Value::Object(map))
@@ -1143,6 +1155,7 @@ fn append_activity(
         closed_at: None,
         tags_snapshot,
         note: None,
+        auto_project: None,
     });
     file.events = trim_events(file.events);
     if let Err(e) = crate::fs_utils::write_json(&path, &file) {
@@ -1150,8 +1163,14 @@ fn append_activity(
     }
 }
 
-/// 给该账号最近一条尚未关闭的事件补 closedAt(实例 running true→false 时调用)
-fn close_latest_activity(state: &AppState, account_id: &str, at: i64) {
+/// 给该账号最近一条尚未关闭的事件补 closedAt,
+/// 并写入关闭时最近活跃工作区路径(auto_project,无则保持 None)
+fn close_latest_activity(
+    state: &AppState,
+    account_id: &str,
+    at: i64,
+    auto_project: Option<String>,
+) {
     let path = state.data_path("account_activity.json");
     let _guard = state.activity_lock.lock().unwrap();
     let mut file: crate::models::AccountActivityFile = crate::fs_utils::read_json(&path);
@@ -1164,6 +1183,7 @@ fn close_latest_activity(state: &AppState, account_id: &str, at: i64) {
         match target {
             Some(e) => {
                 e.closed_at = Some(at);
+                e.auto_project = auto_project;
                 true
             }
             None => false,
@@ -1349,6 +1369,37 @@ fn account_projects(data_dir: Option<&str>) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// 该实例最近活跃工作区路径:只在 workspace.json 与 state.vscdb 同时存在时参与比较,
+/// 取 workspace.json mtime 最新者;解析失败返回 None,不报错。
+fn latest_workspace_path(data_dir: &str) -> Option<String> {
+    let ws_root = Path::new(data_dir).join("User").join("workspaceStorage");
+    let entries = std::fs::read_dir(&ws_root).ok()?;
+    let mut best: Option<(i64, String)> = None;
+    for entry in entries.flatten() {
+        let ws_dir = entry.path();
+        let ws_json = ws_dir.join("workspace.json");
+        if !ws_json.is_file() || !ws_dir.join("state.vscdb").exists() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&ws_json) else {
+            continue;
+        };
+        let Some(path) = project_path_from_workspace_json(&raw) else {
+            continue;
+        };
+        let mtime = std::fs::metadata(&ws_json)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if best.as_ref().map_or(true, |(m, _)| mtime > *m) {
+            best = Some((mtime, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 /// 项目路径最后一段作为展示名
 fn project_display_name(path: &str) -> String {
     path.split(['\\', '/'])
@@ -1438,6 +1489,7 @@ pub async fn account_activity_list(
                 "entry": e.entry,
                 "closedAt": e.closed_at,
                 "note": e.note,
+                "autoProject": e.auto_project,
             })
         })
         .collect();
@@ -1587,7 +1639,7 @@ pub fn export_activity_csv(
         activity.events.iter().filter(|e| e.at >= cutoff).collect();
     rows.sort_by_key(|e| e.at);
     let mut events_csv = String::from(
-        "\u{feff}date,time,accountId,accountName,entry,openedAt,closedAt,durationMin,suspicious,tags,note\n",
+        "\u{feff}date,time,accountId,accountName,entry,openedAt,closedAt,durationMin,suspicious,tags,note,autoProject\n",
     );
     for e in &rows {
         let (closed_at, duration_min, suspicious) = match e.closed_at {
@@ -1604,7 +1656,7 @@ pub fn export_activity_csv(
             _ => (String::new(), "0.00".to_string(), "false".to_string()),
         };
         events_csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{}\n",
             shanghai_date(e.at).format("%Y-%m-%d"),
             shanghai_local(e.at, false),
             csv_escape_field(&e.account_id),
@@ -1616,6 +1668,7 @@ pub fn export_activity_csv(
             suspicious,
             csv_escape_field(&e.tags_snapshot.join(";")),
             csv_escape_field(e.note.as_deref().unwrap_or("")),
+            csv_escape_field(e.auto_project.as_deref().unwrap_or("")),
         ));
     }
 
@@ -3046,6 +3099,7 @@ mod tests {
             closed_at: None,
             tags_snapshot: Vec::new(),
             note: None,
+            auto_project: None,
         };
         let path = state.data_path("account_activity.json");
         crate::fs_utils::write_json(
@@ -3082,6 +3136,7 @@ mod tests {
             closed_at: None,
             tags_snapshot: Vec::new(),
             note: None,
+            auto_project: None,
         };
         let events = vec![
             ev(now),
@@ -3106,6 +3161,7 @@ mod tests {
                 closed_at: None,
                 tags_snapshot: Vec::new(),
                 note: None,
+                auto_project: None,
             })
             .collect();
 
@@ -3200,6 +3256,7 @@ mod tests {
             closed_at: None,
             tags_snapshot: Vec::new(),
             note: None,
+            auto_project: None,
         };
         let path = state.data_path("account_activity.json");
         crate::fs_utils::write_json(
@@ -3210,7 +3267,7 @@ mod tests {
         )
         .unwrap();
 
-        close_latest_activity(&state, "a1", 999);
+        close_latest_activity(&state, "a1", 999, None);
 
         let got: crate::models::AccountActivityFile = crate::fs_utils::read_json(&path);
         assert_eq!(got.events.len(), 2);
@@ -3235,15 +3292,70 @@ mod tests {
                     closed_at: Some(150),
                     tags_snapshot: Vec::new(),
                     note: None,
+                    auto_project: None,
                 }],
             },
         )
         .unwrap();
 
-        close_latest_activity(&state, "a1", 999);
+        close_latest_activity(&state, "a1", 999, None);
 
         let got: crate::models::AccountActivityFile = crate::fs_utils::read_json(&path);
         assert_eq!(got.events[0].closed_at, Some(150), "已关闭事件不被覆盖");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A65:最近活跃工作区取 workspace.json mtime 最新者,
+    /// 且只在 workspace.json 与 state.vscdb 同时存在时参与比较
+    #[test]
+    fn latest_workspace_path_picks_newest() {
+        let root = case_dir("a65_latest_ws");
+        let ws = root.join("User").join("workspaceStorage");
+        let mk = |name: &str, uri: &str, with_db: bool| {
+            let d = ws.join(name);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(
+                d.join("workspace.json"),
+                format!(r#"{{"workspace":"{uri}"}}"#),
+            )
+            .unwrap();
+            if with_db {
+                fs::write(d.join("state.vscdb"), b"db").unwrap();
+            }
+            d
+        };
+        mk("aaa", "file:///D:/proj/old", true);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        mk("bbb", "file:///D:/proj/new", true);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        // 更晚但缺 state.vscdb 的目录不得参与比较
+        mk("ccc", "file:///D:/proj/no-db", false);
+
+        let got = latest_workspace_path(&root.to_string_lossy());
+        assert_eq!(
+            got.as_deref(),
+            Some("D:/proj/new"),
+            "必须取 workspace.json 最新且 state.vscdb 存在的目录"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A65:无 workspaceStorage 或目录为空 → None,不报错
+    #[test]
+    fn latest_workspace_path_returns_none_when_missing() {
+        let root = case_dir("a65_no_ws");
+        fs::create_dir_all(root.join("User").join("workspaceStorage")).unwrap();
+        assert!(
+            latest_workspace_path(&root.to_string_lossy()).is_none(),
+            "空目录返回 None"
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        let missing = case_dir("a65_no_dir");
+        assert!(
+            latest_workspace_path(&missing.to_string_lossy()).is_none(),
+            "目录不存在返回 None"
+        );
+        let _ = fs::remove_dir_all(&missing);
     }
 }
