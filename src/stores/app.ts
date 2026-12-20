@@ -286,7 +286,7 @@ export const useAppStore = defineStore('app', () => {
   const usageDaily = ref<ActivityUsageDay[]>([])
   const projectIndex = ref<ActivityProjectIndex[]>([])
   // A67:自动续期状态(uid -> 最近一次尝试)
-  const autoRenewStatus = ref<Record<string, { result: string; message: string; lastAttemptAt: number }>>({})
+  const autoRenewStatus = ref<Record<string, { result: 'success' | 'failed' | 'pending' | 'skipped'; message: string; lastAttemptAt: number }>>({})
 
   // 计算属性
   const enabledAccounts = computed(() => accounts.value.filter(a => a.enabled))

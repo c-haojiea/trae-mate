@@ -1270,7 +1270,7 @@ pub struct AutoRenewAttempt {
     #[serde(default)]
     pub last_attempt_at: i64,
     #[serde(default)]
-    pub result: String, // success | failed | skipped
+    pub result: String, // success | failed | pending | skipped
     #[serde(default)]
     pub message: String,
     /// 最近 10 次尝试时刻(毫秒),用于「今天 < 2 次」判断
@@ -1383,6 +1383,20 @@ pub fn should_auto_renew(
     true
 }
 
+/// A67-B:软失败(尚未到 TRAE 续期窗口/实例已在运行),不告警
+pub fn is_soft_renew_failure(message: &str) -> bool {
+    message.starts_with("timeout:") || message == "skipped:running"
+}
+
+/// A67-B:失败分类:软失败记 pending,其余(含 20403/20405/UserInfoNotMatchError/提升不足等)记 failed
+pub fn classify_renew_failure(message: &str) -> &'static str {
+    if is_soft_renew_failure(message) {
+        "pending"
+    } else {
+        "failed"
+    }
+}
+
 /// 读取启动后新增的实例 main.log(logs/<时间戳>/main.log)
 fn read_new_main_logs(data_dir: &str, since_ms: i64) -> Option<String> {
     let logs_root = Path::new(data_dir).join("logs");
@@ -1486,9 +1500,10 @@ pub async fn auto_renew_account(app: &AppHandle, account_id: &str) -> Result<Str
         Ok(r) => r,
         Err(e) => {
             let msg = format!("启动失败: {e}");
-            record_auto_renew_attempt(state.inner(), &uid, "failed", &msg);
-            crate::fs_utils::app_log(&state.data_dir, &format!("自动续期 failed uid={uid} {msg}"));
-            return Ok(format!("failed:{msg}"));
+            let result = classify_renew_failure(&msg);
+            record_auto_renew_attempt(state.inner(), &uid, result, &msg);
+            crate::fs_utils::app_log(&state.data_dir, &format!("自动续期 {result} uid={uid} {msg}"));
+            return Ok(format!("{result}:{msg}"));
         }
     };
     crate::fs_utils::app_log(&state.data_dir, &format!("自动续期: 已启动实例 uid={uid}"));
@@ -1529,11 +1544,24 @@ pub async fn auto_renew_account(app: &AppHandle, account_id: &str) -> Result<Str
         }
         Err(e) => ("failed", e),
     };
+    // A67-B:成功不变;失败按软/硬分类(未到窗口 → pending,不告警)
+    let result = if result == "success" {
+        "success"
+    } else {
+        classify_renew_failure(&message)
+    };
     record_auto_renew_attempt(state.inner(), &uid, result, &message);
-    crate::fs_utils::app_log(
-        &state.data_dir,
-        &format!("自动续期 {result} uid={uid} {message}"),
-    );
+    if result == "pending" {
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!("自动续期 pending(未到窗口) uid={uid} msg={message}"),
+        );
+    } else {
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!("自动续期 {result} uid={uid} {message}"),
+        );
+    }
     Ok(format!("{result}:{message}"))
 }
 
@@ -1584,10 +1612,16 @@ pub async fn run_auto_renew_pass(app: &AppHandle, cancel: &std::sync::atomic::At
     }
 }
 
-/// 自动续期状态(前端卡片提示用)
+/// 自动续期状态(前端卡片提示用);读取时把旧的 timeout 类 failed 归一为 pending(不写回文件)
 #[tauri::command]
 pub fn auto_renew_status(state: State<'_, AppState>) -> serde_json::Value {
-    serde_json::to_value(load_auto_renew_state(state.inner())).unwrap_or(serde_json::Value::Null)
+    let mut st = load_auto_renew_state(state.inner());
+    for a in st.attempts.values_mut() {
+        if a.result == "failed" && is_soft_renew_failure(&a.message) {
+            a.result = "pending".to_string();
+        }
+    }
+    serde_json::to_value(st).unwrap_or(serde_json::Value::Null)
 }
 
 /// 毫秒时间戳 → Asia/Shanghai 自然日
@@ -3897,5 +3931,29 @@ mod tests {
             !should_auto_renew(&acct, &s, now, &st),
             "距上次 <6h 必须冷却"
         );
+    }
+
+    /// A67-B:timeout 类(未到 24h 窗口)为软失败 → pending
+    #[test]
+    fn auto_renew_timeout_is_soft_failure() {
+        assert!(is_soft_renew_failure("timeout:no exchangeToken"));
+        assert_eq!(classify_renew_failure("timeout:no exchangeToken"), "pending");
+        assert!(is_soft_renew_failure("skipped:running"));
+        assert_eq!(classify_renew_failure("skipped:running"), "pending");
+    }
+
+    /// A67-B:20403/20405/UserInfoNotMatchError/提升不足 均属硬失败
+    #[test]
+    fn auto_renew_hard_failures_stay_failed() {
+        let hard = [
+            "20403 device not match",
+            "20405 some error",
+            "UserInfoNotMatchError",
+            "续期后到期时间提升不足 7 天(before=1797660331405, after=1797660331405)",
+        ];
+        for msg in hard {
+            assert!(!is_soft_renew_failure(msg), "{msg} 不应判为软失败");
+            assert_eq!(classify_renew_failure(msg), "failed", "{msg} 应保持 failed");
+        }
     }
 }
