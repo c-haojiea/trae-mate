@@ -234,6 +234,34 @@ pub struct AppSettings {
     /// 自动快照时间 "HH:mm",默认 23:55
     #[serde(default = "default_snapshot_time")]
     pub credits_snapshot_time: String,
+    /// 到期自动续期:剩余时间不足阈值时自动启动实例换取新 token
+    #[serde(default = "default_auto_renew_enabled")]
+    pub auto_renew_enabled: bool,
+    /// 触发阈值(小时):剩余时间小于它才处理,默认 26
+    #[serde(default = "default_auto_renew_threshold_hours")]
+    pub auto_renew_threshold_hours: i64,
+    /// 允许续期时段起 "HH:mm",默认 08:00
+    #[serde(default = "default_auto_renew_start")]
+    pub auto_renew_start: String,
+    /// 允许续期时段止 "HH:mm",默认 22:00
+    #[serde(default = "default_auto_renew_end")]
+    pub auto_renew_end: String,
+}
+
+fn default_auto_renew_enabled() -> bool {
+    true
+}
+
+fn default_auto_renew_threshold_hours() -> i64 {
+    26
+}
+
+fn default_auto_renew_start() -> String {
+    "08:00".into()
+}
+
+fn default_auto_renew_end() -> String {
+    "22:00".into()
 }
 
 fn default_checkin_interval() -> u32 {
@@ -261,6 +289,10 @@ impl Default for AppSettings {
             launch_at_login: false,
             credits_snapshot_enabled: true,
             credits_snapshot_time: "23:55".into(),
+            auto_renew_enabled: default_auto_renew_enabled(),
+            auto_renew_threshold_hours: default_auto_renew_threshold_hours(),
+            auto_renew_start: default_auto_renew_start(),
+            auto_renew_end: default_auto_renew_end(),
         }
     }
 }
@@ -289,6 +321,14 @@ pub struct PartialAppSettings {
     pub credits_snapshot_enabled: Option<bool>,
     #[serde(default)]
     pub credits_snapshot_time: Option<String>,
+    #[serde(default)]
+    pub auto_renew_enabled: Option<bool>,
+    #[serde(default)]
+    pub auto_renew_threshold_hours: Option<i64>,
+    #[serde(default)]
+    pub auto_renew_start: Option<String>,
+    #[serde(default)]
+    pub auto_renew_end: Option<String>,
 }
 
 impl AppSettings {
@@ -325,6 +365,18 @@ impl AppSettings {
         if let Some(v) = p.credits_snapshot_time {
             // 合法性统一在命令层校验,这里原样写入
             self.credits_snapshot_time = v;
+        }
+        if let Some(v) = p.auto_renew_enabled {
+            self.auto_renew_enabled = v;
+        }
+        if let Some(v) = p.auto_renew_threshold_hours {
+            self.auto_renew_threshold_hours = v;
+        }
+        if let Some(v) = p.auto_renew_start {
+            self.auto_renew_start = v;
+        }
+        if let Some(v) = p.auto_renew_end {
+            self.auto_renew_end = v;
         }
     }
 }

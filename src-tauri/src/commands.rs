@@ -735,6 +735,36 @@ pub fn save_settings(
             ));
         }
     }
+    // 自动续期:阈值 6-72 小时;时段 HH:MM 且 start < end(未提交的一侧沿用当前值比较)
+    if let Some(v) = settings.auto_renew_threshold_hours {
+        if !(6..=72).contains(&v) {
+            return Err(AppError::Launch(
+                "自动续期阈值需在 6-72 小时之间".into(),
+            ));
+        }
+    }
+    let (cur_start, cur_end) = {
+        let data = state.data.lock().unwrap();
+        let s = data.get_settings();
+        (s.auto_renew_start.clone(), s.auto_renew_end.clone())
+    };
+    let start = settings
+        .auto_renew_start
+        .clone()
+        .unwrap_or(cur_start);
+    let end = settings.auto_renew_end.clone().unwrap_or(cur_end);
+    if settings.auto_renew_start.is_some() || settings.auto_renew_end.is_some() {
+        if !scheduler::validate_hhmm(&start) || !scheduler::validate_hhmm(&end) {
+            return Err(AppError::Launch(
+                "自动续期时段格式无效,应为 HH:MM(00:00-23:59)".into(),
+            ));
+        }
+        if start >= end {
+            return Err(AppError::Launch(
+                "自动续期时段开始时间必须早于结束时间".into(),
+            ));
+        }
+    }
     let mut data = state.data.lock().unwrap();
     let s = data.save_settings(settings);
     data.save(&state.path)?;
@@ -1229,6 +1259,335 @@ fn latest_unclosed_at(state: &AppState, account_id: &str) -> Option<i64> {
         .filter(|e| e.account_id == account_id && e.closed_at.is_none())
         .map(|e| e.at)
         .max()
+}
+
+// ===== A67: 到期自动续期 =====
+
+/// 自动续期尝试记录(按 uid)
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoRenewAttempt {
+    #[serde(default)]
+    pub last_attempt_at: i64,
+    #[serde(default)]
+    pub result: String, // success | failed | skipped
+    #[serde(default)]
+    pub message: String,
+    /// 最近 10 次尝试时刻(毫秒),用于「今天 < 2 次」判断
+    #[serde(default)]
+    pub attempt_ats: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoRenewState {
+    #[serde(default)]
+    pub attempts: std::collections::HashMap<String, AutoRenewAttempt>,
+}
+
+fn auto_renew_uid(acct: &Account) -> String {
+    acct.desktop_user_id
+        .clone()
+        .or_else(|| acct.user_id.clone())
+        .unwrap_or_else(|| acct.id.clone())
+}
+
+fn load_auto_renew_state(state: &AppState) -> AutoRenewState {
+    crate::fs_utils::read_json(&state.data_path("auto_renew_state.json"))
+}
+
+fn save_auto_renew_state(state: &AppState, st: &AutoRenewState) {
+    if let Err(e) = crate::fs_utils::write_json(&state.data_path("auto_renew_state.json"), st) {
+        crate::fs_utils::app_log(&state.data_dir, &format!("写入自动续期状态失败: {e}"));
+    }
+}
+
+fn hhmm_minutes(s: &str) -> Option<i64> {
+    if !scheduler::validate_hhmm(s) {
+        return None;
+    }
+    Some(s[..2].parse::<i64>().ok()? * 60 + s[3..].parse::<i64>().ok()?)
+}
+
+fn shanghai_minute_of_day(now_ms: i64) -> i64 {
+    use chrono::Timelike;
+    let dt = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_default();
+    let local = dt.with_timezone(&chrono_tz::Asia::Shanghai);
+    (local.hour() as i64) * 60 + local.minute() as i64
+}
+
+fn shanghai_day_start_ms(now_ms: i64) -> i64 {
+    use chrono::TimeZone;
+    let dt = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_default();
+    let local = dt.with_timezone(&chrono_tz::Asia::Shanghai);
+    let Some(start) = local.date_naive().and_hms_opt(0, 0, 0) else {
+        return 0;
+    };
+    chrono_tz::Asia::Shanghai
+        .from_local_datetime(&start)
+        .single()
+        .map(|d| d.timestamp_millis())
+        .unwrap_or(0)
+}
+
+/// 是否应自动续期(纯函数,便于单测)
+pub fn should_auto_renew(
+    acct: &Account,
+    settings: &AppSettings,
+    now_ms: i64,
+    state: &AutoRenewState,
+) -> bool {
+    if !settings.auto_renew_enabled || !acct.enabled {
+        return false;
+    }
+    let status = acct.credential_status.as_deref().unwrap_or("");
+    if status != "valid" && status != "expired" {
+        return false;
+    }
+    let Some(exp) = acct.expires_at else {
+        return false;
+    };
+    let threshold_ms = settings.auto_renew_threshold_hours * 3_600_000;
+    if exp - now_ms >= threshold_ms {
+        return false;
+    }
+    let (Some(start), Some(end)) = (
+        hhmm_minutes(&settings.auto_renew_start),
+        hhmm_minutes(&settings.auto_renew_end),
+    ) else {
+        return false;
+    };
+    let minute = shanghai_minute_of_day(now_ms);
+    if start >= end || minute < start || minute >= end {
+        return false;
+    }
+    if let Some(a) = state.attempts.get(&auto_renew_uid(acct)) {
+        let day_start = shanghai_day_start_ms(now_ms);
+        let today = a
+            .attempt_ats
+            .iter()
+            .filter(|t| **t >= day_start && **t < day_start + 86_400_000)
+            .count();
+        if today >= 2 {
+            return false;
+        }
+        if a.last_attempt_at > 0 && now_ms - a.last_attempt_at < 6 * 3_600_000 {
+            return false;
+        }
+    }
+    if let Some(dir) = acct.data_dir.as_deref().filter(|d| !d.is_empty()) {
+        if trae_machine::is_instance_running(dir).0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// 读取启动后新增的实例 main.log(logs/<时间戳>/main.log)
+fn read_new_main_logs(data_dir: &str, since_ms: i64) -> Option<String> {
+    let logs_root = Path::new(data_dir).join("logs");
+    let entries = std::fs::read_dir(&logs_root).ok()?;
+    let mut out = String::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        let mtime = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if mtime + 15_000 < since_ms {
+            continue;
+        }
+        let log = entry.path().join("main.log");
+        if let Ok(text) = std::fs::read_to_string(&log) {
+            // 只取尾部,避免大日志占用内存
+            let start = text.len().saturating_sub(200_000);
+            out.push_str(&text[start..]);
+            out.push('\n');
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn summarize_log_line(text: &str, marker: &str) -> String {
+    text.lines()
+        .rev()
+        .find(|l| l.contains(marker))
+        .map(|l| l.trim().chars().take(160).collect())
+        .unwrap_or_else(|| marker.to_string())
+}
+
+/// 轮询实例日志等待 exchangeToken 结果(最多 180 秒,每 10 秒一次)
+async fn wait_exchange_token(data_dir: &str, since_ms: i64) -> Result<(), String> {
+    let deadline = since_ms + 180_000;
+    loop {
+        if let Some(text) = read_new_main_logs(data_dir, since_ms) {
+            // 失败标记优先:exchangeToken 成功但随后 UserInfoNotMatchError 的账号不能算成功
+            for marker in ["20403", "20405", "UserInfoNotMatchError"] {
+                if text.contains(marker) {
+                    return Err(format!(
+                        "exchangeToken 失败: {}",
+                        summarize_log_line(&text, marker)
+                    ));
+                }
+            }
+            if text.contains("[exchangeToken] response success") {
+                // 留出 TRAE 落盘新凭据的时间,避免立刻关闭导致新 token 未保存
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                return Ok(());
+            }
+        }
+        if now_ms() >= deadline {
+            return Err("timeout:no exchangeToken".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    }
+}
+
+fn record_auto_renew_attempt(state: &AppState, uid: &str, result: &str, message: &str) {
+    let now = now_ms();
+    let mut st = load_auto_renew_state(state);
+    let e = st.attempts.entry(uid.to_string()).or_default();
+    e.last_attempt_at = now;
+    e.result = result.to_string();
+    e.message = message.to_string();
+    e.attempt_ats.push(now);
+    if e.attempt_ats.len() > 10 {
+        let extra = e.attempt_ats.len() - 10;
+        e.attempt_ats.drain(0..extra);
+    }
+    save_auto_renew_state(state, &st);
+}
+
+/// 对单个账号执行一次自动续期:启动实例 → 等 exchangeToken → 关实例 → 回读凭据 → 记状态
+pub async fn auto_renew_account(app: &AppHandle, account_id: &str) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let account = {
+        let data = state.data.lock().unwrap();
+        data.get_accounts()
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+    }
+    .ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    let uid = auto_renew_uid(&account);
+    if let Some(dir) = account.data_dir.as_deref().filter(|d| !d.is_empty()) {
+        if trae_machine::is_instance_running(dir).0 {
+            return Ok("skipped:running".into());
+        }
+    }
+    let before_exp = account.expires_at.unwrap_or(0);
+    let started_at = now_ms();
+    let launch = match launch_account_by_id_entry(app, account_id, "auto_renew") {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("启动失败: {e}");
+            record_auto_renew_attempt(state.inner(), &uid, "failed", &msg);
+            crate::fs_utils::app_log(&state.data_dir, &format!("自动续期 failed uid={uid} {msg}"));
+            return Ok(format!("failed:{msg}"));
+        }
+    };
+    crate::fs_utils::app_log(&state.data_dir, &format!("自动续期: 已启动实例 uid={uid}"));
+    let outcome = wait_exchange_token(&launch.data_dir, started_at).await;
+    // 无论成败:只关闭由本函数启动的实例
+    let _ = trae_machine::kill_instance(&launch.data_dir);
+    let (result, message) = match outcome {
+        Ok(()) => {
+            let client = app.state::<reqwest::Client>();
+            match crate::checkin::refresh_account_credential(&account, client.inner(), state.inner())
+                .await
+            {
+                Ok(_) => {
+                    let after_exp = {
+                        let data = state.data.lock().unwrap();
+                        data.get_accounts()
+                            .iter()
+                            .find(|a| a.id == account_id)
+                            .and_then(|a| a.expires_at)
+                            .unwrap_or(0)
+                    };
+                    if after_exp - before_exp >= 7 * 86_400_000 {
+                        (
+                            "success",
+                            format!("到期时间延后 {} 天", (after_exp - before_exp) / 86_400_000),
+                        )
+                    } else {
+                        (
+                            "failed",
+                            format!(
+                                "续期后到期时间提升不足 7 天(before={before_exp}, after={after_exp})"
+                            ),
+                        )
+                    }
+                }
+                Err(e) => ("failed", format!("回读凭据失败: {e}")),
+            }
+        }
+        Err(e) => ("failed", e),
+    };
+    record_auto_renew_attempt(state.inner(), &uid, result, &message);
+    crate::fs_utils::app_log(
+        &state.data_dir,
+        &format!("自动续期 {result} uid={uid} {message}"),
+    );
+    Ok(format!("{result}:{message}"))
+}
+
+/// 单次巡检:选出命中账号串行续期,两个账号之间至少间隔 5 分钟
+pub async fn run_auto_renew_pass(app: &AppHandle, cancel: &std::sync::atomic::AtomicBool) {
+    let state = app.state::<AppState>();
+    let (accounts, settings) = {
+        let data = state.data.lock().unwrap();
+        (data.get_accounts().to_vec(), data.get_settings())
+    };
+    if !settings.auto_renew_enabled {
+        return;
+    }
+    let st = load_auto_renew_state(state.inner());
+    let now = now_ms();
+    let mut targets: Vec<String> = accounts
+        .iter()
+        .filter(|a| should_auto_renew(a, &settings, now, &st))
+        .map(|a| a.id.clone())
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    // 到期最近的先处理
+    targets.sort_by_key(|id| {
+        accounts
+            .iter()
+            .find(|a| &a.id == id)
+            .and_then(|a| a.expires_at)
+            .unwrap_or(i64::MAX)
+    });
+    let mut last_start: Option<std::time::Instant> = None;
+    for id in targets {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        if let Some(t) = last_start {
+            let gap = std::time::Duration::from_secs(5 * 60);
+            let elapsed = t.elapsed();
+            if elapsed < gap
+                && !crate::checkin::sleep_interruptible(cancel, gap - elapsed).await
+            {
+                break;
+            }
+        }
+        let _ = auto_renew_account(app, &id).await;
+        last_start = Some(std::time::Instant::now());
+    }
+}
+
+/// 自动续期状态(前端卡片提示用)
+#[tauri::command]
+pub fn auto_renew_status(state: State<'_, AppState>) -> serde_json::Value {
+    serde_json::to_value(load_auto_renew_state(state.inner())).unwrap_or(serde_json::Value::Null)
 }
 
 /// 毫秒时间戳 → Asia/Shanghai 自然日
@@ -3441,5 +3800,102 @@ mod tests {
             "目录不存在返回 None"
         );
         let _ = fs::remove_dir_all(&missing);
+    }
+
+    // ===== A67:自动续期筛选 =====
+
+    fn renew_now(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
+        use chrono::TimeZone;
+        chrono_tz::Asia::Shanghai
+            .with_ymd_and_hms(y, mo, d, h, mi, 0)
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    fn renew_acct(id: &str, now: i64, exp_offset_h: i64, status: &str) -> Account {
+        let raw = format!(
+            r#"{{"id":"{id}","name":"{id}","cookie":"","createdAt":1,"enabled":true,"credentialStatus":"{status}","expiresAt":{}}}"#,
+            now + exp_offset_h * 3_600_000
+        );
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    /// A67:阈值 26h 下只选剩余 20h 与已过期,30h 不选
+    #[test]
+    fn auto_renew_selects_within_threshold() {
+        let now = renew_now(2026, 12, 20, 10, 0);
+        let s = AppSettings::default();
+        let st = AutoRenewState::default();
+        assert!(should_auto_renew(&renew_acct("a20", now, 20, "valid"), &s, now, &st));
+        assert!(!should_auto_renew(&renew_acct("a30", now, 30, "valid"), &s, now, &st));
+        assert!(
+            should_auto_renew(&renew_acct("aexp", now, -5, "expired"), &s, now, &st),
+            "已过期且 expired 也允许尝试"
+        );
+    }
+
+    /// A67:时段外(23:00)不触发
+    #[test]
+    fn auto_renew_skips_outside_window() {
+        let now = renew_now(2026, 12, 20, 23, 0);
+        let s = AppSettings::default();
+        let st = AutoRenewState::default();
+        assert!(!should_auto_renew(&renew_acct("a1", now, 1, "valid"), &s, now, &st));
+        // 时段起/止:08:00 命中,22:00 不命中(左闭右开)
+        let at_start = renew_now(2026, 12, 20, 8, 0);
+        let a = renew_acct("a2", at_start, 1, "valid");
+        assert!(should_auto_renew(&a, &s, at_start, &st));
+        let at_end = renew_now(2026, 12, 20, 22, 0);
+        let a = renew_acct("a3", at_end, 1, "valid");
+        assert!(!should_auto_renew(&a, &s, at_end, &st));
+    }
+
+    /// A67:凭证状态非 valid/expired(如 expiring)不触发
+    #[test]
+    fn auto_renew_skips_invalid_credential() {
+        let now = renew_now(2026, 12, 20, 10, 0);
+        let s = AppSettings::default();
+        let st = AutoRenewState::default();
+        assert!(!should_auto_renew(&renew_acct("a1", now, 1, "expiring"), &s, now, &st));
+        assert!(!should_auto_renew(&renew_acct("a2", now, 1, ""), &s, now, &st));
+    }
+
+    /// A67:当天已 2 次不再触发;1 次但距上次 <6h 也不触发
+    #[test]
+    fn auto_renew_state_limits_two_attempts_per_day() {
+        let now = renew_now(2026, 12, 20, 10, 0);
+        let s = AppSettings::default();
+        let acct = renew_acct("a1", now, 1, "valid");
+        let uid = auto_renew_uid(&acct);
+
+        let mut st = AutoRenewState::default();
+        st.attempts.insert(
+            uid.clone(),
+            AutoRenewAttempt {
+                last_attempt_at: now - 7 * 3_600_000,
+                result: "failed".into(),
+                message: String::new(),
+                attempt_ats: vec![now - 8 * 3_600_000, now - 7 * 3_600_000],
+            },
+        );
+        assert!(
+            !should_auto_renew(&acct, &s, now, &st),
+            "当天已 2 次必须停止"
+        );
+
+        let mut st = AutoRenewState::default();
+        st.attempts.insert(
+            uid,
+            AutoRenewAttempt {
+                last_attempt_at: now - 3_600_000,
+                result: "failed".into(),
+                message: String::new(),
+                attempt_ats: vec![now - 3_600_000],
+            },
+        );
+        assert!(
+            !should_auto_renew(&acct, &s, now, &st),
+            "距上次 <6h 必须冷却"
+        );
     }
 }

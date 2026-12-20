@@ -224,6 +224,65 @@
     </div>
 
     <div class="settings-section card">
+      <h3 class="section-title">自动续期</h3>
+      <p class="section-desc">剩余时间不足阈值时自动启动实例完成续期；会短暂弹出 TRAE 窗口</p>
+
+      <div class="setting-item">
+        <div class="setting-info">
+          <span class="setting-label">到期自动续期</span>
+          <span class="setting-desc">剩余时间不足阈值时自动启动实例完成续期；会短暂弹出 TRAE 窗口</span>
+        </div>
+        <div
+          class="switch"
+          :class="{ active: store.settings?.autoRenewEnabled }"
+          @click="toggleAutoRenew"
+        ></div>
+      </div>
+
+      <div class="setting-item">
+        <div class="setting-info">
+          <span class="setting-label">触发阈值（小时）</span>
+          <span class="setting-desc">TRAE 约在剩余 24 小时内启动才续期，留 2 小时余量</span>
+        </div>
+        <input
+          type="number"
+          min="6"
+          max="72"
+          class="input time-input"
+          :value="store.settings?.autoRenewThresholdHours ?? 26"
+          @change="updateAutoRenewThreshold"
+          :disabled="!store.settings?.autoRenewEnabled"
+        />
+      </div>
+
+      <div class="setting-item">
+        <div class="setting-info">
+          <span class="setting-label">允许时段</span>
+          <span class="setting-desc">仅在此期间巡检并启动实例</span>
+        </div>
+        <div class="time-range">
+          <input
+            type="time"
+            class="input time-input"
+            :value="store.settings?.autoRenewStart ?? '08:00'"
+            @change="updateAutoRenewStart"
+            :disabled="!store.settings?.autoRenewEnabled"
+          />
+          <span class="range-sep">-</span>
+          <input
+            type="time"
+            class="input time-input"
+            :value="store.settings?.autoRenewEnd ?? '22:00'"
+            @change="updateAutoRenewEnd"
+            :disabled="!store.settings?.autoRenewEnabled"
+          />
+        </div>
+      </div>
+
+      <p class="setting-desc auto-renew-note">巡检周期：每 4 小时一次</p>
+    </div>
+
+    <div class="settings-section card">
       <h3 class="section-title">实例启动 · TRAE 客户端路径</h3>
       <p class="section-desc">自动识别 Trae CN / TRAE SOLO CN 等候选客户端；扫描失败时可手动选择</p>
 
@@ -415,6 +474,29 @@ async function updateCreditsSnapshotTime(e: Event) {
   await store.saveSettings({ creditsSnapshotTime: value })
 }
 
+// A67:自动续期
+async function toggleAutoRenew() {
+  if (!store.settings) return
+  await store.saveSettings({ autoRenewEnabled: !store.settings.autoRenewEnabled })
+}
+
+async function updateAutoRenewThreshold(e: Event) {
+  const raw = Number((e.target as HTMLInputElement).value)
+  if (!Number.isFinite(raw)) return
+  const value = Math.min(72, Math.max(6, Math.round(raw)))
+  await store.saveSettings({ autoRenewThresholdHours: value })
+}
+
+async function updateAutoRenewStart(e: Event) {
+  const value = (e.target as HTMLInputElement).value
+  await store.saveSettings({ autoRenewStart: value })
+}
+
+async function updateAutoRenewEnd(e: Event) {
+  const value = (e.target as HTMLInputElement).value
+  await store.saveSettings({ autoRenewEnd: value })
+}
+
 async function updateCheckinInterval(e: Event) {
   const value = parseInt((e.target as HTMLSelectElement).value)
   await store.saveSettings({ autoCheckinIntervalMin: value })
@@ -445,6 +527,21 @@ async function toggleLaunchAtLogin() {
 .settings-panel {
   max-width: 720px;
   margin: 0 auto;
+}
+
+/* A67:自动续期时段 */
+.time-range {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.range-sep {
+  color: var(--text-secondary);
+}
+
+.auto-renew-note {
+  margin: 4px 0 0;
 }
 
 /* 危险轮廓按钮(清空冷却) */

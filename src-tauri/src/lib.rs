@@ -271,6 +271,7 @@ pub fn run() {
             commands::start_scheduler,
             commands::stop_scheduler,
             commands::get_next_run_time,
+            commands::auto_renew_status,
             // 多开实例
             commands::launch_account_multi,
             commands::get_trae_exe_path,

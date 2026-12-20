@@ -57,6 +57,9 @@ pub fn start_scheduler(app: AppHandle) {
         spawn_snapshot_loop(app.clone(), my_gen, cancel.clone());
     }
 
+    // 到期自动续期:独立循环,每 4 小时巡检一次(与签到开关无关)
+    spawn_auto_renew_loop(app.clone(), my_gen, cancel.clone());
+
     if !settings.auto_checkin {
         return;
     }
@@ -177,10 +180,45 @@ fn spawn_snapshot_loop(app: AppHandle, my_gen: u64, cancel: Arc<AtomicBool>) {
     });
 }
 
+/// 自动续期巡检周期(固定 4 小时)
+pub(crate) const AUTO_RENEW_CHECK_SECS: u64 = 4 * 3600;
+
+/// 自动续期巡检循环:启动后 60 秒首次检查,之后每 4 小时一次。
+/// 每次只做轻量读盘(账号库 + code.lock),命中账号串行处理。
+fn spawn_auto_renew_loop(app: AppHandle, my_gen: u64, cancel: Arc<AtomicBool>) {
+    tauri::async_runtime::spawn(async move {
+        if !sleep_interruptible(&cancel, Duration::from_secs(60)).await {
+            return;
+        }
+        loop {
+            if !is_current(&app, my_gen) {
+                break;
+            }
+            let enabled = {
+                app.state::<AppState>()
+                    .inner()
+                    .data
+                    .lock()
+                    .unwrap()
+                    .get_settings()
+                    .auto_renew_enabled
+            };
+            if enabled {
+                crate::commands::run_auto_renew_pass(&app, cancel.as_ref()).await;
+            }
+            if !is_current(&app, my_gen) {
+                break;
+            }
+            if !sleep_interruptible(&cancel, Duration::from_secs(AUTO_RENEW_CHECK_SECS)).await {
+                break;
+            }
+        }
+    });
+}
+
 /// 主循环动作(纯决策,便于单测)
 #[derive(Debug, PartialEq)]
-pub(crate) enum Plan {
-    RunNow,
+pub(crate) enum Plan {    RunNow,
     RetryIn(Duration),
     SleepToNextDay,
 }

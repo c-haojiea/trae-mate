@@ -233,6 +233,14 @@ export interface AppSettings {
   creditsSnapshotEnabled: boolean
   /** 自动快照时间 "HH:mm" */
   creditsSnapshotTime: string
+  /** A67:到期自动续期开关 */
+  autoRenewEnabled?: boolean
+  /** 触发阈值(小时) */
+  autoRenewThresholdHours?: number
+  /** 允许时段起 "HH:mm" */
+  autoRenewStart?: string
+  /** 允许时段止 "HH:mm" */
+  autoRenewEnd?: string
   // 以下字段为兼容旧 UI(已隐藏),desktop 模式下后端不再使用
   checkinMode?: 'webview' | 'api'
   apiConfig?: {
@@ -277,6 +285,8 @@ export const useAppStore = defineStore('app', () => {
   const usageByAccount = ref<ActivityUsageAccount[]>([])
   const usageDaily = ref<ActivityUsageDay[]>([])
   const projectIndex = ref<ActivityProjectIndex[]>([])
+  // A67:自动续期状态(uid -> 最近一次尝试)
+  const autoRenewStatus = ref<Record<string, { result: string; message: string; lastAttemptAt: number }>>({})
 
   // 计算属性
   const enabledAccounts = computed(() => accounts.value.filter(a => a.enabled))
@@ -299,6 +309,7 @@ export const useAppStore = defineStore('app', () => {
       accounts.value = result || []
       // 账号集合变化时同步刷新批量实例状态缓存(不阻塞列表渲染)
       void fetchAllInstanceStates()
+      void fetchAutoRenewStatus()
     } catch (e) {
       console.error('获取账号列表失败:', e)
     }
@@ -721,6 +732,16 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  // A67:读取自动续期状态(轻量读盘)
+  async function fetchAutoRenewStatus() {
+    try {
+      const res = await invoke<{ attempts?: Record<string, any> } | null>('auto_renew_status')
+      autoRenewStatus.value = res?.attempts || {}
+    } catch (e) {
+      console.error('获取自动续期状态失败:', e)
+    }
+  }
+
   // 初始化
   async function init() {
     loading.value = true
@@ -730,7 +751,8 @@ export const useAppStore = defineStore('app', () => {
         fetchLogs(),
         fetchSettings(),
         fetchNextRunTime(),
-        fetchCreditsDaily()
+        fetchCreditsDaily(),
+        fetchAutoRenewStatus()
       ])
       // 一键签到实时进度事件
       await listen<CheckinProgressEvent>('checkin-start', (e) => {
@@ -774,6 +796,7 @@ export const useAppStore = defineStore('app', () => {
     activityAccounts,
     activityEvents,
     activityGeneratedAt,
+    autoRenewStatus,
     uiState,
     usageByAccount,
     usageDaily,

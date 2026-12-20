@@ -25,6 +25,8 @@
             <span v-if="account.note" class="note-text" :title="account.note">{{ notePreview }}</span>
             <span v-else class="note-add">＋ 备注</span>
           </div>
+          <!-- A67:最近一次自动续期失败提示 -->
+          <div v-if="renewFailed" class="renew-failed">自动续期失败 · 需手动处理</div>
         </div>
       </div>
       <div class="switch" :class="{ active: account.enabled }" @click="handleToggle">
@@ -197,6 +199,12 @@ const props = defineProps<{
 
 const emit = defineEmits(['toggle', 'delete', 'edit', 'notify'])
 const store = useAppStore()
+
+// A67:最近一次自动续期是否失败(uid 与后端状态文件同口径)
+const renewFailed = computed(() => {
+  const uid = props.account.desktopUserId || props.account.userId || props.account.id
+  return store.autoRenewStatus?.[uid]?.result === 'failed'
+})
 
 const checkingIn = ref(false)
 const launching = ref(false)
@@ -930,6 +938,13 @@ function formatDateTime(timestamp: number): string {
 .note-row:hover .note-add {
   opacity: 1;
   color: var(--accent);
+}
+
+/* A67:自动续期失败提示 */
+.renew-failed {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #f59e0b;
 }
 
 /* A63:标签胶囊输入框 */
